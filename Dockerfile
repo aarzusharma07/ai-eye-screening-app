@@ -1,5 +1,5 @@
 # Stage 1: Build Flutter Web frontend
-FROM ghcr.io/cirruslabs/flutter:3.50.1 AS flutter-builder
+FROM ghcr.io/cirruslabs/flutter:stable AS flutter-builder
 
 WORKDIR /frontend
 
