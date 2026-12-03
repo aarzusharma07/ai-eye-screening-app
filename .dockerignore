@@ -1,0 +1,28 @@
+.git/
+.venv/
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/*.pyd
+*.log
+.DS_Store
+
+# Secrets & local DB/storage artifacts
+backend/.env
+backend/eye_screening.db
+backend/postgres_data/
+backend/data/
+backend/image_data/
+backend/report_data/
+backend/static/
+backend/app/ml/captone-final-0.ipynb
+
+# Flutter build & platform folders not needed for web build
+eye_screening_app/build/
+eye_screening_app/.dart_tool/
+eye_screening_app/.idea/
+eye_screening_app/android/
+eye_screening_app/ios/
+eye_screening_app/macos/
+eye_screening_app/linux/
+eye_screening_app/windows/

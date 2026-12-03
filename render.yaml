@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: eye-screening-app
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        sync: false          # Set your Supabase Session Pooler PostgreSQL URL in Render dashboard
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_ALGORITHM
+        value: HS256
+      - key: ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "1440"
+      - key: CORS_ORIGINS
+        value: "*"
+      - key: UPLOAD_DIR
+        value: /app/data/images
+      - key: REPORT_DIR
+        value: /app/data/reports
+      - key: STATIC_DIR
+        value: /app/static
+      - key: MODEL_PATH
+        value: /app/app/ml/best_glaucoma_model_refined.pth
+      - key: DR_MODEL_PATH
+        value: /app/app/ml/best_dr_model.pth
