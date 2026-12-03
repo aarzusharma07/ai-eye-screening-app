@@ -32,9 +32,11 @@ class _ReferralReportScreenState extends State<ReferralReportScreen> {
 
   String _riskLabel() {
     bool hasHigh = widget.predictions.any((p) =>
-        (p['risk_category'] as String? ?? '').toLowerCase() == 'high');
+        (p['glaucoma_risk'] ?? p['risk_category'] ?? '').toString().toLowerCase() == 'high' ||
+        (p['dr_risk'] ?? '').toString().toLowerCase() == 'high');
     bool hasMedium = widget.predictions.any((p) =>
-        (p['risk_category'] as String? ?? '').toLowerCase() == 'medium');
+        (p['glaucoma_risk'] ?? p['risk_category'] ?? '').toString().toLowerCase() == 'medium' ||
+        (p['dr_risk'] ?? '').toString().toLowerCase() == 'medium');
     if (hasHigh) return 'High';
     if (hasMedium) return 'Medium';
     return 'Low';
@@ -104,12 +106,17 @@ class _ReferralReportScreenState extends State<ReferralReportScreen> {
             const SizedBox(height: 20),
 
             _buildSection('AI Screening Results', {
-              for (final p in widget.predictions)
-                '${p['eye']} Eye — ${(p['class'] as String).toUpperCase()}':
-                    '${((p['probability'] as num).toDouble() * 100).toStringAsFixed(1)}% (${p['risk_category']} Risk)',
+              for (final p in widget.predictions) ...{
+                '${p['eye']} Eye — Glaucoma (${((p['glaucoma_class'] ?? p['class'] ?? 'normal') as String).toUpperCase()})':
+                    '${(((p['glaucoma_probability'] ?? p['probability'] ?? 0.0) as num).toDouble() * 100).toStringAsFixed(1)}% (${p['glaucoma_risk'] ?? p['risk_category'] ?? 'Low'} Risk)',
+                '${p['eye']} Eye — DR (${((p['dr_class'] ?? 'No DR') as String).toUpperCase()})':
+                    '${(((p['dr_probability'] ?? 0.0) as num).toDouble() * 100).toStringAsFixed(1)}% (${p['dr_risk'] ?? 'Low'} Risk)',
+              },
               'Overall Risk Level': _riskLabel(),
-              'Confidence':
-                  '${((widget.predictions.isNotEmpty ? (widget.predictions.first['confidence'] as num).toDouble() : 0) * 100).toStringAsFixed(0)}%',
+              'Glaucoma Confidence':
+                  '${((widget.predictions.isNotEmpty ? ((widget.predictions.first['glaucoma_confidence'] ?? widget.predictions.first['confidence'] ?? 0) as num).toDouble() : 0) * 100).toStringAsFixed(0)}%',
+              'DR Confidence':
+                  '${((widget.predictions.isNotEmpty ? ((widget.predictions.first['dr_confidence'] ?? 0) as num).toDouble() : 0) * 100).toStringAsFixed(0)}%',
             }),
             const SizedBox(height: 20),
 

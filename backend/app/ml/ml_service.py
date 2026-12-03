@@ -293,7 +293,7 @@ class MLService:
             with Image.open(image_path) as raw_image:
                 image = raw_image.convert("RGB")
                 preprocess = transforms.Compose([
-                    transforms.Resize((300, 300)),
+                    transforms.Resize((512, 512)),
                     transforms.ToTensor(),
                     transforms.Normalize(
                         mean=[0.485, 0.456, 0.406],
@@ -308,7 +308,7 @@ class MLService:
                 select_class_idx=lambda p: int(torch.argmax(p).item()),
                 image_path=image_path,
                 heatmap_path=heatmap_path,
-                fallback_size=(300, 300),
+                fallback_size=(512, 512),
             )
             del input_tensor
 
@@ -340,47 +340,97 @@ class MLService:
             raise RuntimeError(f"DR ML inference failed: {e}") from e
 
     def _get_mock_dr_prediction(self, image_path: str, heatmap_path: str, diabetes_duration: float = 0.0) -> Tuple[Dict[str, Any], str]:
-        # Generate realistic DR prediction based on diabetes duration
+        """
+        Fallback DR screening analyzer used when best_dr_model.pth is not available.
+        Combines green-channel retinal lesion saliency (microvascular dark anomalies +
+        bright exudates) with patient diabetes duration and saves a lesion heatmap.
+        """
+        lesion_score = 0.0
+        saliency_written = False
+
         try:
             img = cv2.imread(image_path)
-            center_val = np.mean(img[150:250, 150:250]) if img is not None else 128
-        except Exception:
-            center_val = 128
+            if img is not None:
+                resized = cv2.resize(img, (300, 300))
+                gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
 
-        # Deterministic but pseudo-random variation based on center_val
-        val_mod = int(center_val) % 5
+                # Eroded fundus foreground mask to ignore dark circular scanner borders
+                fg_mask = (gray > 15).astype(np.uint8) * 255
+                erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+                fg_mask = cv2.erode(fg_mask, erode_kernel)
+                if np.count_nonzero(fg_mask) < 0.05 * fg_mask.size:
+                    fg_mask = np.ones_like(gray, dtype=np.uint8) * 255
 
-        if diabetes_duration == 0.0:
-            pred_class = "No DR"
-            prob = 0.02 + (val_mod * 0.01)
-            confidence = 0.98 - (val_mod * 0.01)
-            risk = "Low"
-        elif diabetes_duration > 10.0:
-            pred_class = "Proliferative"
-            prob = 0.85 + (val_mod * 0.02)
-            confidence = 0.82
-            risk = "High"
-        elif diabetes_duration > 7.0:
-            pred_class = "Severe"
-            prob = 0.72 + (val_mod * 0.02)
-            confidence = 0.78
-            risk = "High"
-        elif diabetes_duration > 4.0:
-            pred_class = "Moderate"
-            prob = 0.52 + (val_mod * 0.03)
-            confidence = 0.75
-            risk = "Medium"
+                green = resized[:, :, 1]
+                clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+                g_norm = clahe.apply(green)
+
+                lesion_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+                blackhat = cv2.morphologyEx(g_norm, cv2.MORPH_BLACKHAT, lesion_kernel)
+                tophat = cv2.morphologyEx(g_norm, cv2.MORPH_TOPHAT, lesion_kernel)
+
+                mask_bool = fg_mask > 0
+                dark_vals = blackhat[mask_bool].astype(np.float32)
+                bright_vals = tophat[mask_bool].astype(np.float32)
+
+                dark_energy = float(np.percentile(dark_vals, 97)) / 255.0 if dark_vals.size else 0.0
+                bright_energy = float(np.percentile(bright_vals, 98)) / 255.0 if bright_vals.size else 0.0
+                lesion_score = float(np.clip(0.55 * dark_energy + 0.45 * bright_energy, 0.0, 1.0))
+
+                # Build lesion-focused saliency heatmap
+                combined_map = (
+                    0.6 * blackhat.astype(np.float32) + 0.4 * tophat.astype(np.float32)
+                ) * (fg_mask.astype(np.float32) / 255.0)
+                combined_map = cv2.GaussianBlur(combined_map, (21, 21), 0)
+                map_min, map_max = float(combined_map.min()), float(combined_map.max())
+                if map_max > map_min:
+                    norm_map = (combined_map - map_min) / (map_max - map_min)
+                else:
+                    norm_map = np.zeros_like(combined_map)
+
+                orig_400 = cv2.resize(img, (400, 400))
+                cam_400 = cv2.resize(norm_map, (400, 400))
+                heatmap_color = cv2.applyColorMap(np.uint8(255 * cam_400), cv2.COLORMAP_JET)
+                overlaid = cv2.addWeighted(orig_400, 0.6, heatmap_color, 0.4, 0)
+                cv2.imwrite(heatmap_path, overlaid)
+                saliency_written = True
+        except Exception as e:
+            print(f"Fallback DR image analysis error: {e}")
+
+        if not saliency_written:
+            self._write_fallback_heatmap(image_path, heatmap_path)
+
+        # Combine image lesion cues with clinical diabetes duration
+        duration_score = min(max(diabetes_duration, 0.0) / 14.0, 1.0)
+        if diabetes_duration > 0.0:
+            dr_prob = float(np.clip(0.50 * lesion_score + 0.50 * duration_score, 0.04, 0.96))
         else:
-            pred_class = "Mild"
-            prob = 0.22 + (val_mod * 0.04)
-            confidence = 0.72
-            risk = "Low"
+            dr_prob = float(np.clip(0.65 * lesion_score, 0.02, 0.78))
 
-        self._write_fallback_heatmap(image_path, heatmap_path)
+        if dr_prob >= 0.82:
+            pred_class = "Proliferative"
+            risk = "High"
+            confidence = min(0.92, 0.78 + (dr_prob - 0.82) * 0.6)
+        elif dr_prob >= 0.65:
+            pred_class = "Severe"
+            risk = "High"
+            confidence = 0.76 + (dr_prob - 0.65) * 0.4
+        elif dr_prob >= 0.42:
+            pred_class = "Moderate"
+            risk = "Medium"
+            confidence = 0.72 + (dr_prob - 0.42) * 0.3
+        elif dr_prob >= 0.22:
+            pred_class = "Mild"
+            risk = "Low"
+            confidence = 0.70 + (dr_prob - 0.22) * 0.3
+        else:
+            pred_class = "No DR"
+            risk = "Low"
+            confidence = max(0.75, 1.0 - dr_prob)
 
         return {
             "prediction_class": pred_class,
-            "probability": float(round(prob, 4)),
+            "probability": float(round(dr_prob, 4)),
             "confidence": float(round(confidence, 4)),
             "risk_category": risk
         }, heatmap_path

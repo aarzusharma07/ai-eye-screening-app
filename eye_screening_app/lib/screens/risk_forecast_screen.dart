@@ -25,9 +25,11 @@ class RiskForecastScreen extends StatelessWidget {
 
   String _riskLabel() {
     bool hasHigh = predictions.any((p) =>
-        (p['risk_category'] as String? ?? '').toLowerCase() == 'high');
+        (p['glaucoma_risk'] ?? p['risk_category'] ?? '').toString().toLowerCase() == 'high' ||
+        (p['dr_risk'] ?? '').toString().toLowerCase() == 'high');
     bool hasMedium = predictions.any((p) =>
-        (p['risk_category'] as String? ?? '').toLowerCase() == 'medium');
+        (p['glaucoma_risk'] ?? p['risk_category'] ?? '').toString().toLowerCase() == 'medium' ||
+        (p['dr_risk'] ?? '').toString().toLowerCase() == 'medium');
     if (hasHigh) return 'High Risk';
     if (hasMedium) return 'Medium Risk';
     return 'Low Risk';
