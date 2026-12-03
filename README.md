@@ -8,8 +8,7 @@ The client is built with Flutter and communicates with a FastAPI backend over a 
 
 | Component | URL |
 |---|---|
-| Frontend (Vercel) | https://eye-screening-frontend.vercel.app |
-| Backend API (Render) | https://eye-screening-app.onrender.com/api |
+| live demo | https://eye-screening-app-x8gm.onrender.com |
 | Source code | https://github.com/aarzusharma07/eye-screening |
 
 > **Note on first load:** the backend runs on a hosting tier that may spin down when idle. The first request after a period of inactivity can take up to a minute to respond. If login or analysis seems unresponsive, wait briefly and retry.
