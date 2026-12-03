@@ -3,8 +3,8 @@ FROM ghcr.io/cirruslabs/flutter:3.50.1 AS flutter-builder
 
 WORKDIR /frontend
 
-# Copy dependency manifests first for layer caching
-COPY eye_screening_app/pubspec.yaml eye_screening_app/pubspec.lock ./
+# Copy dependency manifest first for layer caching
+COPY eye_screening_app/pubspec.yaml ./
 RUN flutter pub get
 
 # Copy Flutter source and build release web bundle
