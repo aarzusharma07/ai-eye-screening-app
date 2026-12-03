@@ -1,3 +1,4 @@
+import gc
 import os
 import torch
 import torch.nn as nn
@@ -5,10 +6,16 @@ import torchvision.transforms as transforms
 import numpy as np
 from PIL import Image
 import cv2
-from typing import Tuple, Dict, Any
+from typing import Tuple, Dict, Any, Callable
 
 from app.config import settings
 from app.ml.model import get_model
+
+try:
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+except Exception:
+    pass
 
 class MLService:
     def __init__(self):
@@ -34,7 +41,10 @@ class MLService:
             )
             model = model.to(self.device)
             model.eval()
+            for param in model.parameters():
+                param.requires_grad_(False)
             self.model = model
+            gc.collect()
             print(f"ML Model loaded successfully on {self.device} from {weights_path}")
         except Exception as e:
             print(f"Error loading glaucoma model: {e}")
@@ -58,7 +68,10 @@ class MLService:
             )
             dr_model = dr_model.to(self.device)
             dr_model.eval()
+            for param in dr_model.parameters():
+                param.requires_grad_(False)
             self.dr_model = dr_model
+            gc.collect()
             print(f"DR ML Model loaded successfully on {self.device} from {weights_path}")
         except Exception as e:
             print(f"Error loading DR model: {e}")
@@ -126,6 +139,71 @@ class MLService:
                 "details": f"Error calculating quality: {str(e)}"
             }
 
+    def _run_gradcam_inference(
+        self,
+        model: nn.Module,
+        input_tensor: torch.Tensor,
+        select_class_idx: Callable[[torch.Tensor], int],
+        image_path: str,
+        heatmap_path: str,
+        fallback_size: Tuple[int, int] = (224, 224),
+    ) -> torch.Tensor:
+        """
+        Runs memory-efficient EfficientNet-B3 inference + Grad-CAM.
+        Features[0:8] run under torch.no_grad() and all weights are frozen so
+        autograd only tracks features[8] -> classifier, avoiding OOM on 512MB hosts.
+        """
+        with torch.no_grad():
+            feat = input_tensor
+            for idx in range(8):
+                feat = model.features[idx](feat)
+        feat = feat.detach()
+
+        act = model.features[8][0](feat)
+        act.requires_grad_(True)
+        act.retain_grad()
+
+        h = model.features[8][1](act)
+        h = model.features[8][2](h)
+        h = model.avgpool(h)
+        h = torch.flatten(h, 1)
+        outputs = model.classifier(h)
+
+        probs = torch.softmax(outputs, dim=1).squeeze(0).detach()
+        class_idx = select_class_idx(probs)
+        outputs[0, class_idx].backward()
+
+        grads_tensor = act.grad[0].detach() if act.grad is not None else None
+        acts_tensor = act[0].detach()
+
+        if grads_tensor is not None:
+            weights = torch.mean(grads_tensor, dim=(1, 2), keepdim=True)
+            cam = torch.sum(weights * acts_tensor, dim=0)
+            cam = torch.relu(cam)
+
+            cam_np = cam.cpu().numpy()
+            cam_min, cam_max = cam_np.min(), cam_np.max()
+            if cam_max > cam_min:
+                cam_np = (cam_np - cam_min) / (cam_max - cam_min)
+            else:
+                cam_np = np.zeros_like(cam_np)
+
+            original_img = cv2.imread(image_path)
+            if original_img is not None:
+                original_img = cv2.resize(original_img, (400, 400))
+                cam_resized = cv2.resize(cam_np, (400, 400))
+                cam_heatmap = cv2.applyColorMap(np.uint8(255 * cam_resized), cv2.COLORMAP_JET)
+                overlaid = cv2.addWeighted(original_img, 0.6, cam_heatmap, 0.4, 0)
+                cv2.imwrite(heatmap_path, overlaid)
+            else:
+                cv2.imwrite(heatmap_path, np.uint8(255 * cv2.resize(cam_np, fallback_size)))
+        else:
+            self._write_fallback_heatmap(image_path, heatmap_path)
+
+        del feat, act, h, outputs, grads_tensor, acts_tensor
+        gc.collect()
+        return probs
+
     def predict_glaucoma(self, image_path: str, save_heatmap_dir: str) -> Tuple[Dict[str, Any], str]:
         """
         Runs PyTorch inference on the retinal image.
@@ -144,45 +222,35 @@ class MLService:
 
         try:
             # Preprocessing
-            image = Image.open(image_path).convert("RGB")
-            preprocess = transforms.Compose([
-                transforms.Resize((224, 224)),
-                transforms.ToTensor(),
-                transforms.Normalize(
-                    mean=[0.485, 0.456, 0.406],
-                    std=[0.229, 0.224, 0.225]
-                )
-            ])
-            input_tensor = preprocess(image).unsqueeze(0).to(self.device)
+            with Image.open(image_path) as raw_image:
+                image = raw_image.convert("RGB")
+                preprocess = transforms.Compose([
+                    transforms.Resize((224, 224)),
+                    transforms.ToTensor(),
+                    transforms.Normalize(
+                        mean=[0.485, 0.456, 0.406],
+                        std=[0.229, 0.224, 0.225]
+                    )
+                ])
+                input_tensor = preprocess(image).unsqueeze(0).to(self.device)
 
-            # Define Grad-CAM hooks on last convolutional layer
-            # In EfficientNet, it's model.features[8][0] or model.features[-1][0]
-            target_layer = self.model.features[8][0]
-            
-            gradients = []
-            activations = []
+            probs = self._run_gradcam_inference(
+                model=self.model,
+                input_tensor=input_tensor,
+                select_class_idx=lambda p: 0 if p[0].item() > p[1].item() else 1,
+                image_path=image_path,
+                heatmap_path=heatmap_path,
+                fallback_size=(224, 224),
+            )
+            del input_tensor
 
-            def save_gradient(module, grad_input, grad_output):
-                gradients.append(grad_output[0].detach())
-
-            def save_activation(module, input, output):
-                activations.append(output.detach())
-
-            # Register temporary hooks
-            handle_forward = target_layer.register_forward_hook(save_activation)
-            handle_backward = target_layer.register_full_backward_hook(save_gradient)
-
-            # Forward pass
-            outputs = self.model(input_tensor)
-            probs = torch.softmax(outputs, dim=1).squeeze(0)
-            
             glaucoma_prob = probs[0].item()
             normal_prob = probs[1].item()
 
             # We predict glaucoma if glaucoma_prob > normal_prob
             pred_class = "glaucoma" if glaucoma_prob > normal_prob else "normal"
             confidence = glaucoma_prob if pred_class == "glaucoma" else normal_prob
-            
+
             # Define risk category based on glaucoma probability
             if glaucoma_prob >= 0.7:
                 risk_category = "High"
@@ -190,44 +258,6 @@ class MLService:
                 risk_category = "Medium"
             else:
                 risk_category = "Low"
-
-            # Compute Grad-CAM backward pass
-            class_idx = 0 if pred_class == "glaucoma" else 1
-            self.model.zero_grad()
-            outputs[0, class_idx].backward()
-
-            # Remove hooks
-            handle_forward.remove()
-            handle_backward.remove()
-
-            # Generate and save heatmap
-            if len(gradients) > 0 and len(activations) > 0:
-                grads = gradients[0][0]
-                acts = activations[0][0]
-                weights = torch.mean(grads, dim=(1, 2), keepdim=True)
-                cam = torch.sum(weights * acts, dim=0)
-                cam = torch.relu(cam)
-                
-                cam_np = cam.cpu().numpy()
-                cam_min, cam_max = cam_np.min(), cam_np.max()
-                if cam_max > cam_min:
-                    cam_np = (cam_np - cam_min) / (cam_max - cam_min)
-                else:
-                    cam_np = np.zeros_like(cam_np)
-
-                # Overlay on original image
-                original_img = cv2.imread(image_path)
-                if original_img is not None:
-                    original_img = cv2.resize(original_img, (400, 400))
-                    cam_resized = cv2.resize(cam_np, (400, 400))
-                    cam_heatmap = cv2.applyColorMap(np.uint8(255 * cam_resized), cv2.COLORMAP_JET)
-                    overlaid = cv2.addWeighted(original_img, 0.6, cam_heatmap, 0.4, 0)
-                    cv2.imwrite(heatmap_path, overlaid)
-                else:
-                    # Write simple heatmap grid
-                    cv2.imwrite(heatmap_path, np.uint8(255 * cv2.resize(cam_np, (224, 224))))
-            else:
-                self._write_fallback_heatmap(image_path, heatmap_path)
 
             return {
                 "prediction_class": pred_class,
@@ -260,37 +290,29 @@ class MLService:
 
         try:
             # Preprocessing
-            image = Image.open(image_path).convert("RGB")
-            preprocess = transforms.Compose([
-                transforms.Resize((300, 300)),
-                transforms.ToTensor(),
-                transforms.Normalize(
-                    mean=[0.485, 0.456, 0.406],
-                    std=[0.229, 0.224, 0.225]
-                )
-            ])
-            input_tensor = preprocess(image).unsqueeze(0).to(self.device)
+            with Image.open(image_path) as raw_image:
+                image = raw_image.convert("RGB")
+                preprocess = transforms.Compose([
+                    transforms.Resize((300, 300)),
+                    transforms.ToTensor(),
+                    transforms.Normalize(
+                        mean=[0.485, 0.456, 0.406],
+                        std=[0.229, 0.224, 0.225]
+                    )
+                ])
+                input_tensor = preprocess(image).unsqueeze(0).to(self.device)
 
-            # Define Grad-CAM hooks on last convolutional layer
-            target_layer = self.dr_model.features[8][0]
-            
-            gradients = []
-            activations = []
+            probs = self._run_gradcam_inference(
+                model=self.dr_model,
+                input_tensor=input_tensor,
+                select_class_idx=lambda p: int(torch.argmax(p).item()),
+                image_path=image_path,
+                heatmap_path=heatmap_path,
+                fallback_size=(300, 300),
+            )
+            del input_tensor
 
-            def save_gradient(module, grad_input, grad_output):
-                gradients.append(grad_output[0].detach())
-
-            def save_activation(module, input, output):
-                activations.append(output.detach())
-
-            handle_forward = target_layer.register_forward_hook(save_activation)
-            handle_backward = target_layer.register_full_backward_hook(save_gradient)
-
-            # Forward pass
-            outputs = self.dr_model(input_tensor)
-            probs = torch.softmax(outputs, dim=1).squeeze(0)
-
-            pred_class_idx = torch.argmax(probs).item()
+            pred_class_idx = int(torch.argmax(probs).item())
             dr_classes = ["No DR", "Mild", "Moderate", "Severe", "Proliferative"]
             pred_class = dr_classes[pred_class_idx]
             confidence = probs[pred_class_idx].item()
@@ -305,41 +327,6 @@ class MLService:
                 risk_category = "Medium"
             else:
                 risk_category = "Low"
-
-            # Compute Grad-CAM backward pass
-            self.dr_model.zero_grad()
-            outputs[0, pred_class_idx].backward()
-
-            # Remove hooks
-            handle_forward.remove()
-            handle_backward.remove()
-
-            # Generate and save heatmap
-            if len(gradients) > 0 and len(activations) > 0:
-                grads = gradients[0][0]
-                acts = activations[0][0]
-                weights = torch.mean(grads, dim=(1, 2), keepdim=True)
-                cam = torch.sum(weights * acts, dim=0)
-                cam = torch.relu(cam)
-                
-                cam_np = cam.cpu().numpy()
-                cam_min, cam_max = cam_np.min(), cam_np.max()
-                if cam_max > cam_min:
-                    cam_np = (cam_np - cam_min) / (cam_max - cam_min)
-                else:
-                    cam_np = np.zeros_like(cam_np)
-
-                original_img = cv2.imread(image_path)
-                if original_img is not None:
-                    original_img = cv2.resize(original_img, (400, 400))
-                    cam_resized = cv2.resize(cam_np, (400, 400))
-                    cam_heatmap = cv2.applyColorMap(np.uint8(255 * cam_resized), cv2.COLORMAP_JET)
-                    overlaid = cv2.addWeighted(original_img, 0.6, cam_heatmap, 0.4, 0)
-                    cv2.imwrite(heatmap_path, overlaid)
-                else:
-                    cv2.imwrite(heatmap_path, np.uint8(255 * cv2.resize(cam_np, (300, 300))))
-            else:
-                self._write_fallback_heatmap(image_path, heatmap_path)
 
             return {
                 "prediction_class": pred_class,
